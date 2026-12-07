@@ -9,9 +9,38 @@
 @interface CinemaWindow ()
 @property (nonatomic) NSURL *homeURL;
 @property (nonatomic) WKWebView *webView;
+@property (nonatomic) NSProgressIndicator *loadingIndicator;
+@property (nonatomic) WKNavigation *activeNavigation;
+@property (nonatomic) NSURL *failedURL;
 @property (nonatomic) NSMutableSet<CinemaWindow *> *popups;
 @property (nonatomic, weak) CinemaWindow *opener;
 @end
+
+static BOOL isHTTPSURL(NSURL *url) {
+    return [url.scheme.lowercaseString isEqualToString:@"https"] && url.host.length &&
+        url.user == nil && url.password == nil;
+}
+
+static BOOL isKinopoiskURL(NSURL *url) {
+    if (!isHTTPSURL(url) || (url.port && url.port.integerValue != 443)) {
+        return NO;
+    }
+    NSString *host = url.host.lowercaseString;
+    return [host isEqualToString:@"hd.kinopoisk.ru"] ||
+        [host isEqualToString:@"www.kinopoisk.ru"] || [host isEqualToString:@"kinopoisk.ru"];
+}
+
+static NSURL *kinopoiskURLFromText(NSString *text) {
+    NSString *address = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!address.length || [address rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) {
+        return nil;
+    }
+    if (![address containsString:@"://"]) {
+        address = [@"https://" stringByAppendingString:address];
+    }
+    NSURL *url = [NSURL URLWithString:address];
+    return isKinopoiskURL(url) ? url : nil;
+}
 
 @implementation CinemaWindow
 
@@ -33,9 +62,30 @@
     _webView.UIDelegate = self;
     _webView.allowsBackForwardNavigationGestures = YES;
 
+    NSView *content = [[NSView alloc] initWithFrame:window.contentView.bounds];
+    _webView.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:_webView];
+
+    _loadingIndicator = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
+    _loadingIndicator.style = NSProgressIndicatorStyleSpinning;
+    _loadingIndicator.controlSize = NSControlSizeSmall;
+    _loadingIndicator.displayedWhenStopped = NO;
+    _loadingIndicator.translatesAutoresizingMaskIntoConstraints = NO;
+    [_loadingIndicator setAccessibilityLabel:@"Загрузка страницы"];
+    [content addSubview:_loadingIndicator];
+    [NSLayoutConstraint activateConstraints:@[
+        [_webView.topAnchor constraintEqualToAnchor:content.topAnchor],
+        [_webView.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+        [_webView.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [_webView.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [_loadingIndicator.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],
+        [_loadingIndicator.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+    ]];
+
     window.title = @"Кинопоиск";
     window.contentMinSize = NSMakeSize(600, 400);
-    window.contentView = _webView;
+    window.contentView = content;
+    window.initialFirstResponder = _webView;
     window.delegate = self;
     window.releasedWhenClosed = NO;
     window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
@@ -61,11 +111,60 @@
 }
 
 - (void)reloadPage:(id)sender {
-    if (self.webView.URL) {
+    NSURL *failedURL = self.failedURL;
+    if (failedURL) {
+        [self.webView loadRequest:[NSURLRequest requestWithURL:failedURL]];
+    } else if (self.webView.URL) {
         [self.webView reload];
     } else {
         [self goHome:sender];
     }
+}
+
+- (void)openLink:(id)sender {
+    [self promptForLink:@"" invalid:NO];
+}
+
+- (void)promptForLink:(NSString *)value invalid:(BOOL)invalid {
+    if (self.window.attachedSheet) {
+        return;
+    }
+    NSAlert *prompt = [[NSAlert alloc] init];
+    prompt.messageText = @"Открыть ссылку";
+    prompt.informativeText = invalid ? @"Введите HTTPS-ссылку на Кинопоиск." :
+        @"Вставьте ссылку на фильм, сериал или страницу Кинопоиска.";
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 360, 24)];
+    field.placeholderString = @"https://hd.kinopoisk.ru/…";
+    field.stringValue = value;
+    [field setAccessibilityLabel:@"Ссылка на Кинопоиск"];
+    prompt.accessoryView = field;
+    [prompt addButtonWithTitle:@"Открыть"];
+    [prompt addButtonWithTitle:@"Отмена"];
+    prompt.window.initialFirstResponder = field;
+    [prompt beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertFirstButtonReturn) {
+            return;
+        }
+        NSURL *url = kinopoiskURLFromText(field.stringValue);
+        if (url) {
+            [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
+        } else {
+            // Let AppKit finish dismissing this sheet before presenting another one.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self promptForLink:field.stringValue invalid:YES];
+            });
+        }
+    }];
+}
+
+- (void)copyLink:(id)sender {
+    NSURL *url = self.webView.URL;
+    if (!isKinopoiskURL(url) || self.activeNavigation) {
+        return;
+    }
+    NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
+    [pasteboard clearContents];
+    [pasteboard setString:url.absoluteString forType:NSPasteboardTypeString];
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
@@ -80,7 +179,10 @@
         return self.homeURL != nil;
     }
     if (action == @selector(reloadPage:)) {
-        return self.webView.URL != nil || self.homeURL != nil;
+        return self.failedURL != nil || self.webView.URL != nil || self.homeURL != nil;
+    }
+    if (action == @selector(copyLink:)) {
+        return !self.activeNavigation && isKinopoiskURL(self.webView.URL);
     }
     return YES;
 }
@@ -122,25 +224,60 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     [self.opener.popups removeObject:self];
 }
 
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    self.activeNavigation = navigation;
+    self.failedURL = nil;
+    [self.loadingIndicator startAnimation:nil];
+}
+
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
     self.window.subtitle = webView.URL.host ?: @"";
 }
 
+- (BOOL)finishNavigation:(WKNavigation *)navigation {
+    if (navigation != self.activeNavigation) {
+        return NO;
+    }
+    self.activeNavigation = nil;
+    [self.loadingIndicator stopAnimation:nil];
+    return YES;
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    [self finishNavigation:navigation];
+}
+
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation
       withError:(NSError *)error {
+    [self handleNavigationFailure:navigation error:error];
+}
+
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    [self handleNavigationFailure:navigation error:error];
+}
+
+- (void)handleNavigationFailure:(WKNavigation *)navigation error:(NSError *)error {
     // WebKit can cancel a provisional load when a link opens a separate window.
-    if (![error.domain isEqualToString:NSURLErrorDomain] || error.code == NSURLErrorCancelled) {
+    if (![self finishNavigation:navigation] || ![error.domain isEqualToString:NSURLErrorDomain] ||
+        error.code == NSURLErrorCancelled) {
         return;
     }
-    [self showLoadError:error.localizedDescription
-                 retry:error.userInfo[NSURLErrorFailingURLErrorKey]];
+    NSURL *url = error.userInfo[NSURLErrorFailingURLErrorKey];
+    self.failedURL = isHTTPSURL(url) ? url : self.webView.URL;
+    NSString *message = error.localizedDescription;
+    if (error.code == NSURLErrorNetworkConnectionLost || error.code == NSURLErrorNotConnectedToInternet) {
+        message = @"Проверьте подключение к интернету и попробуйте открыть страницу снова.";
+    }
+    [self showLoadError:message];
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
-    [self showLoadError:@"Встроенный веб-процесс завершился." retry:webView.URL];
+    [self finishNavigation:self.activeNavigation];
+    self.failedURL = webView.URL;
+    [self showLoadError:@"Встроенный веб-процесс завершился."];
 }
 
-- (void)showLoadError:(NSString *)message retry:(NSURL *)url {
+- (void)showLoadError:(NSString *)message {
     if (self.window.attachedSheet) {
         return;
     }
@@ -148,14 +285,10 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     alert.messageText = @"Не удалось загрузить страницу";
     alert.informativeText = message;
     [alert addButtonWithTitle:@"Повторить"];
-    [alert addButtonWithTitle:@"Закрыть"];
+    [alert addButtonWithTitle:@"Отмена"];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
         if (response == NSAlertFirstButtonReturn) {
-            if (url) {
-                [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
-            } else {
-                [self reloadPage:nil];
-            }
+            [self reloadPage:nil];
         }
     }];
 }
@@ -199,6 +332,9 @@ static void installMenu(void) {
     [navigation addItemWithTitle:@"Вперёд" action:@selector(goForward:) keyEquivalent:@"]"];
     [navigation addItemWithTitle:@"Главная" action:@selector(goHome:) keyEquivalent:@"H"];
     [navigation addItemWithTitle:@"Обновить" action:@selector(reloadPage:) keyEquivalent:@"r"];
+    [navigation addItem:NSMenuItem.separatorItem];
+    [navigation addItemWithTitle:@"Открыть ссылку…" action:@selector(openLink:) keyEquivalent:@"o"];
+    [navigation addItemWithTitle:@"Скопировать ссылку" action:@selector(copyLink:) keyEquivalent:@"L"];
 
     NSMenu *windows = addMenu(bar, @"Окно");
     [windows addItemWithTitle:@"Закрыть окно" action:@selector(performClose:) keyEquivalent:@"w"];
