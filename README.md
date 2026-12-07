@@ -27,3 +27,10 @@ make build
 В macOS доступны скачивание HLS через AVFoundation и постоянные ключи FairPlay. Для защищённого контента ключ для офлайн-просмотра должен выдать поставщик видео. [Документация Apple](https://developer.apple.com/documentation/avfoundation/offline-playback-and-storage) · [FairPlay Streaming](https://developer.apple.com/streaming/fps/)
 
 Кинопоиск документирует загрузки для iOS и Android. macOS отсутствует в списке совместимости официального приложения в App Store. Публичного интерфейса для выдачи офлайн-лицензий сторонним приложениям macOS у сервиса не обнаружено. Для офлайн-режима нужен поддерживаемый Кинопоиском способ получать эти лицензии для Mac. Эта сборка требует подключения к интернету. [Справка Кинопоиска](https://yandex.ru/support/kinopoisk/ru/viewing/without-internet) · [App Store](https://apps.apple.com/ru/app/id477718890)
+
+## Лицензия и авторы
+
+Код приложения распространяется по лицензии [Apache License 2.0](LICENSE).
+
+- Автор приложения — Кислов Роман Сергеевич.
+- Автор иконки — Кислова Алиса Романовна.
